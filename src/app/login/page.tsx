@@ -19,9 +19,9 @@ export default function LoginPage() {
     if (roleCookie) {
       const role = roleCookie.split('=')[1];
       if (role === 'viewer') {
-        router.push('/father-view');
+        router.push('/family-dashboard');
       } else if (role === 'editor' || role === 'admin') {
-        router.push('/dashboard');
+        router.push('/accounts/dashboard');
       }
     }
   }, [router]);
@@ -50,11 +50,12 @@ export default function LoginPage() {
 
         document.cookie = `user_role=${user.role}; path=/; max-age=86400`;
         document.cookie = `user_id=${user.id}; path=/; max-age=86400`;
+        window.dispatchEvent(new Event('budget-auth-change'));
 
         if (user.role === 'viewer') {
-          router.push('/father-view');
+          router.push('/family-dashboard');
         } else if (user.role === 'editor' || user.role === 'admin') {
-          router.push('/dashboard');
+          router.push('/accounts/dashboard');
         }
       } else {
         setError(json.error || 'Authentication failed');

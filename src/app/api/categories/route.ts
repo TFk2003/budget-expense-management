@@ -1,111 +1,43 @@
 import { NextResponse } from 'next/server';
 import db from '@/lib/db';
+import { budgetEditorId, withBudgetTransaction } from '@/lib/budget-store';
 
-async function ensureCategoriesSchema() {
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS categories (
-      id SERIAL PRIMARY KEY,
-      name VARCHAR(100) NOT NULL,
-      is_shared_with_father BOOLEAN DEFAULT true,
-      user_id INT
-    );
-  `);
-  await db.query(`ALTER TABLE categories ADD COLUMN IF NOT EXISTS user_id INT;`);
-}
-
-// GET: Fetch all categories
 export async function GET(request: Request) {
-  try {
-    await ensureCategoriesSchema();
-    const { searchParams } = new URL(request.url);
-    const userIdRaw = searchParams.get('userId');
-
-    if (!userIdRaw) {
-      return NextResponse.json({ success: false, error: 'User ID is required' }, { status: 400 });
-    }
-
-    const parsedUserIds = userIdRaw.split(',').map(id => parseInt(id.trim(), 10)).filter(id => !isNaN(id));
-
-    if (parsedUserIds.length === 0) {
-      return NextResponse.json({ success: false, error: 'Invalid User ID format' }, { status: 400 });
-    }
-
-    const result = await db.query(
-      'SELECT DISTINCT id, name, is_shared_with_father FROM categories WHERE user_id = ANY($1::int[]) ORDER BY name ASC;',
-      [parsedUserIds]
-    );
-
-    return NextResponse.json({ success: true, data: result.rows }, { status: 200 });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
-  }
+  const owner = await budgetEditorId(request);
+  if (!owner) return NextResponse.json({ success: false, error: 'An editor account is required.' }, { status: 403 });
+  const result = await db.query(
+    'SELECT id, name, user_id = $1 AS editable FROM categories WHERE user_id = $1 OR user_id IS NULL ORDER BY name', [owner]);
+  return NextResponse.json({ success: true, data: result.rows });
 }
 
-// POST: Add new category
 export async function POST(request: Request) {
-  try {
-    await ensureCategoriesSchema();
-    const body = await request.json();
-    const { userId, name, isSharedWithFather } = body;
-
-    if (!userId || !name) {
-      return NextResponse.json({ success: false, error: 'User ID and Category name are required' }, { status: 400 });
-    }
-
-    const query = `
-      INSERT INTO categories (user_id, name, is_shared_with_father)
-      VALUES ($1, $2, $3)
-      RETURNING *;
-    `;
-    const result = await db.query(query, [userId, name.trim().toLowerCase(), isSharedWithFather ?? true]);
-    return NextResponse.json({ success: true, data: result.rows[0] }, { status: 201 });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
-  }
+  return save(request, false);
 }
-
-// PUT: Update an existing category
 export async function PUT(request: Request) {
-  try {
-    await ensureCategoriesSchema();
-    const body = await request.json();
-    const { id, name, isSharedWithFather } = body;
-
-    if (!id || !name) {
-      return NextResponse.json({ success: false, error: 'Category ID and Name are required' }, { status: 400 });
-    }
-
-    const query = `
-      UPDATE categories
-      SET name = $1, is_shared_with_father = $2
-      WHERE id = $3
-      RETURNING *;
-    `;
-    const result = await db.query(query, [name.trim().toLowerCase(), isSharedWithFather, id]);
-    return NextResponse.json({ success: true, data: result.rows[0] }, { status: 200 });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
-  }
+  return save(request, true);
 }
 
-// DELETE: Delete a category
-export async function DELETE(request: Request) {
+async function save(request: Request, editing: boolean) {
   try {
-    await ensureCategoriesSchema();
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get('id');
-
-    if (!id) {
-      return NextResponse.json({ success: false, error: 'Category ID is required' }, { status: 400 });
-    }
-
-    await db.query('DELETE FROM categories WHERE id = $1;', [id]);
-    return NextResponse.json({ success: true }, { status: 200 });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    const owner = await budgetEditorId(request);
+    if (!owner) return NextResponse.json({ success: false, error: 'An editor account is required.' }, { status: 403 });
+    const body = await request.json();
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 100 || (editing && (!Number.isSafeInteger(body.id) || body.id < 1)))
+      return NextResponse.json({ success: false, error: 'Enter a valid category name.' }, { status: 400 });
+    const result = await withBudgetTransaction(owner, async client => {
+      const duplicate = await client.query(
+        'SELECT id FROM categories WHERE (user_id = $1 OR user_id IS NULL) AND lower(name) = lower($2) AND ($3::integer IS NULL OR id <> $3)',
+        [owner, name, editing ? body.id : null]);
+      if (duplicate.rows.length) return { error: 'A category with that name already exists.' };
+      const saved = editing
+        ? await client.query('UPDATE categories SET name = $2 WHERE user_id = $1 AND id = $3 RETURNING id, name', [owner, name, body.id])
+        : await client.query('INSERT INTO categories (user_id, name) VALUES ($1, $2) RETURNING id, name', [owner, name]);
+      return saved.rows.length ? { data: saved.rows[0] } : { error: 'Category not found.' };
+    });
+    if (result.error) return NextResponse.json({ success: false, error: result.error }, { status: 400 });
+    return NextResponse.json({ success: true, data: result.data }, { status: editing ? 200 : 201 });
+  } catch {
+    return NextResponse.json({ success: false, error: 'Could not save category.' }, { status: 500 });
   }
 }
